@@ -17,6 +17,14 @@ class SQLiteStoreTests(unittest.TestCase):
             self.assertEqual(revision, 7)
             db.close()
 
+    def test_is_pristine_only_when_all_application_tables_are_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = SQLiteStore(os.path.join(tmp, "aniflix.sqlite3"))
+            self.assertTrue(db.is_pristine())
+            db.set_app_setting("general", "welcome", "hello")
+            self.assertFalse(db.is_pristine())
+            db.close()
+
     def test_file_records_are_idempotent_for_source_message(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = SQLiteStore(os.path.join(tmp, "aniflix.sqlite3"))

@@ -211,6 +211,28 @@ class SQLiteStore:
                 raise ValueError("SQLite state snapshot is not a JSON object")
             return data, int(row["revision"])
 
+    def is_pristine(self) -> bool:
+        """Return True only when the database contains no application rows.
+
+        This is used solely to decide whether a first-run default state may be
+        created. Checking every non-internal table prevents a missing snapshot
+        from being mistaken for a new installation when other bot data exists.
+        """
+        with self._lock:
+            tables = self._connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            for row in tables:
+                table_name = str(row["name"])
+                quoted_name = '"' + table_name.replace('"', '""') + '"'
+                exists = self._connection.execute(
+                    f"SELECT 1 FROM {quoted_name} LIMIT 1"
+                ).fetchone()
+                if exists:
+                    return False
+        return True
+
     def save_state(self, state: dict[str, Any], revision: int) -> None:
         payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
         now = datetime.now(timezone.utc).isoformat()

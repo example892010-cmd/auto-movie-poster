@@ -90,8 +90,14 @@ class StateStore:
 
     async def load_state(self) -> None:
         """Load the newest known snapshot; old pinned state is imported once."""
+        # A missing cache file is normal on a first Render deployment because
+        # generated SQLite/JSON state files are intentionally gitignored. Keep
+        # track of an existing-but-invalid cache so corruption is never treated
+        # as permission to create a new empty state.
+        local_state_file_present = os.path.exists(LOCAL_STATE_FILE)
         local_loaded = self._load_local_state()
         database_loaded = False
+        archive_chat_verified = False
         try:
             snapshot = self.database.load_state()
             if snapshot:
@@ -114,6 +120,7 @@ class StateStore:
         remote_revision = -1
         try:
             chat = await self.client.get_chat(self.archive_channel_id)
+            archive_chat_verified = True
             pinned = getattr(chat, "pinned_message", None)
             candidates = []
             if pinned and getattr(pinned, "text", None) and STATE_TAG in pinned.text:
@@ -157,12 +164,35 @@ class StateStore:
         elif database_loaded or local_loaded:
             logger.info("Keeping newer local/database state; archive state is older or unavailable.")
             await self.save_state()
+        elif (
+            archive_chat_verified
+            and not local_state_file_present
+            and self.database.is_pristine()
+        ):
+            # Confirmed first deployment: no local cache, no SQLite snapshot or
+            # other application rows, and the configured archive channel is
+            # reachable but has no ANIFLIX state message. Seed defaults exactly
+            # once and immediately publish + pin a Telegram recovery snapshot.
+            logger.warning(
+                "No previous ANIFLIX state found; initializing a clean first-run state."
+            )
+            self.state = self._merge_defaults(DEFAULT_STATE)
+            self.revision = 0
+            await self.save_state(require_remote_pin=True)
+            if self.state_message_id is None:
+                raise RuntimeError(
+                    "ANIFLIX first-run state was written locally but could not be "
+                    "published to the archive channel. Give the bot permission to "
+                    "send messages and pin messages, then restart it."
+                )
+            logger.info("Fresh ANIFLIX state initialized and pinned successfully.")
         else:
             raise RuntimeError(
-                "No existing ANIFLIX state snapshot was found in SQLite, the legacy cache, "
-                "or the archive channel. Refusing to initialize empty state because that "
-                "could hide existing bot settings and user records. Restore the pinned "
-                "ANIFLIX state message or provide its verified backup before starting."
+                "No existing ANIFLIX state snapshot was found, and safe first-run "
+                "initialization was not possible. The archive channel must be reachable, "
+                "the legacy cache must be absent, and the SQLite database must contain "
+                "no application records. Restore a verified state backup or inspect "
+                "the existing database before starting."
             )
 
         self._save_local_state()
@@ -174,8 +204,13 @@ class StateStore:
         self.database.save_state(snapshot, self.revision)
         self._save_local_state()
 
-    async def save_state(self) -> None:
-        """Persist SQLite first, then local cache and the legacy Telegram state record."""
+    async def save_state(self, *, require_remote_pin: bool = False) -> None:
+        """Persist SQLite first, then local cache and the Telegram recovery record.
+
+        ``require_remote_pin`` is reserved for a pristine first deployment: a
+        local-only initial snapshot is not durable on ephemeral hosting, so the
+        first-run bootstrap must also publish and pin its recovery message.
+        """
         self.revision += 1
         try:
             self._persist_snapshot()
@@ -225,8 +260,22 @@ class StateStore:
                 )
             except Exception as exc:
                 logger.warning("Could not pin state message; check pin permissions: %s", exc)
-        except Exception:
+                if require_remote_pin:
+                    raise RuntimeError(
+                        "Could not pin the initial ANIFLIX state message. Grant the bot "
+                        "Pin Messages permission in the archive channel."
+                    ) from exc
+        except Exception as exc:
             logger.exception("Could not update Telegram's state recovery message.")
+            if require_remote_pin:
+                if isinstance(exc, RuntimeError) and str(exc).startswith(
+                    "Could not pin the initial ANIFLIX state message"
+                ):
+                    raise
+                raise RuntimeError(
+                    "Could not publish the initial ANIFLIX state message. Check that the "
+                    "bot can send messages in the archive channel."
+                ) from exc
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.state.get(key, default)
