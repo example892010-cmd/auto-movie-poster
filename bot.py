@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Iterable
 from urllib.parse import urlparse
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import (
     Message,
     InlineKeyboardMarkup,
@@ -360,16 +361,17 @@ async def _publish_auto_post(client: Client, message: Message, user_id: int):
         # Copying preserves the original poster image; it does not download/re-upload it.
         if len(post_text) <= 1024:
             posted = await message.copy(
-                chat_id=int(channel_id), caption=post_text, parse_mode="markdown"
+                chat_id=int(channel_id), caption=post_text, parse_mode=ParseMode.MARKDOWN
             )
         else:
             posted = await message.copy(chat_id=int(channel_id), caption="")
-            await client.send_message(int(channel_id), post_text, parse_mode="markdown", disable_web_page_preview=True)
+            await client.send_message(int(channel_id), post_text, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
     except Exception as exc:
         logger.exception("Could not publish the generated auto post")
         return await message.reply_text(
-            f"❌ Could not publish the post: `{exc}`\nYour files and batch link are safe. "
-            "Check that the bot can post in the configured channel, then send the poster again."
+            f"❌ Could not publish the post: `{exc}`\n"
+            "Your files and batch link are safe, and the poster step is still pending. "
+            "Fix the specific Telegram error shown above, then send the poster again."
         )
 
     AUTO_POST_SESSIONS.pop(user_id, None)
