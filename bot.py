@@ -36,9 +36,7 @@ from helper.storage import (
     deliver_archived_messages,
     save_batch_manifest,
 )
-from helper.upload_order import (
-    drain_upload_session, ordered_archive_message_ids, sort_upload_messages,
-)
+from helper.upload_order import ordered_archive_message_ids, sort_upload_messages
 from helper.url_shortener import (
     is_http_url,
     make_shortener_start_param,
@@ -320,9 +318,8 @@ def _auto_post_panel_text() -> str:
         f"• Auto posting: **{'ON' if _auto_post_enabled() else 'OFF'}**\n"
         f"• Auto caption rename: **{'ON' if _auto_caption_enabled() else 'OFF'}**\n"
         f"• Posting channel: `{channel_id or 'Not configured'}`\n\n"
-        "Workflow: Admin uploads files with `/getlink` → bot detects episode/season metadata, "
-        "adds `@ANIFLIXANIMETAMIL -` to each Telegram caption after removing uploader @usernames, "
-        "stores every file, creates ONE batch link, asks for a poster, then publishes the post.\n\n"
+        "Workflow: Admin uploads files with `/getlink` → bot stores every file and creates ONE batch link → "
+        "asks for the poster → asks for Audio → asks for Episode Count → publishes the completed template post.\n\n"
         "Captions keep the original filename text. Actual media filenames and thumbnails are never changed."
     )
 
@@ -344,46 +341,61 @@ async def _publish_auto_post(client: Client, message: Message, user_id: int):
         return
     channel_id = _auto_post_setting("channel_id", None)
     if not channel_id:
+        session["step"] = "episode"
+        _persist_auto_post_sessions()
         return await message.reply_text(
             "⚠️ Posting channel is not configured. Open `/admin` → **Auto Caption & Post**, "
-            "set the posting channel, then send the poster image again. Your batch link is safe."
+            "set the posting channel, then send the episode count again. Your batch link is safe."
         )
-    has_photo = bool(getattr(message, "photo", None))
-    document = getattr(message, "document", None)
-    is_image_document = bool(document and str(getattr(document, "mime_type", "")).startswith("image/"))
-    if not (has_photo or is_image_document):
-        return await message.reply_text("Please send the poster as a photo or image document, or /cancel.")
 
-    post_template = _auto_post_setting("post_template", DEFAULT_POST_TEMPLATE)
-    post_text = render_post(
-        post_template, session["metadata"], session["batch_url"],
-    )
-    post_html = render_post_html(
-        post_template, session["metadata"], session["batch_url"],
-    )
+    # The poster was received in an earlier step. Retrieve that exact Telegram
+    # message so the final post can be published after Audio and Episode inputs.
+    poster_chat_id = int(session.get("poster_chat_id") or 0)
+    poster_message_id = int(session.get("poster_message_id") or 0)
+    if not poster_chat_id or not poster_message_id:
+        session["step"] = "poster"
+        _persist_auto_post_sessions()
+        return await message.reply_text(
+            "⚠️ Poster is missing. Please send the poster image again. Your saved files and batch link are safe."
+        )
     try:
-        # Copying preserves the original poster image; it does not download/re-upload it.
-        # All post text is bold, while HTML anchors preserve clickable embedded links.
-        # Telegram counts caption length in UTF-16 code units (important for
-        # emoji-heavy templates). Use a separate text message when the rendered
-        # caption would exceed the media-caption limit.
+        poster = await client.get_messages(poster_chat_id, poster_message_id)
+        if not poster or getattr(poster, "empty", False):
+            raise ValueError("The saved poster message could not be found")
+    except Exception as exc:
+        logger.exception("Could not retrieve the saved auto-post poster")
+        session["step"] = "poster"
+        _persist_auto_post_sessions()
+        return await message.reply_text(
+            f"❌ Could not retrieve the poster: `{exc}`. Please send the poster again; your batch link is safe."
+        )
+
+    metadata = dict(session.get("metadata") or {})
+    metadata["title"] = str(metadata.get("title") or "").strip()
+    metadata["audio"] = str(session.get("audio") or "")
+    metadata["episode"] = str(session.get("episode") or "")
+    post_template = _auto_post_setting("post_template", DEFAULT_POST_TEMPLATE)
+    post_text = render_post(post_template, metadata, session["batch_url"])
+    post_html = render_post_html(post_template, metadata, session["batch_url"])
+    try:
         caption_units = len(post_text.encode("utf-16-le")) // 2
         if caption_units <= 1024:
-            posted = await message.copy(
+            posted = await poster.copy(
                 chat_id=int(channel_id), caption=post_html, parse_mode=ParseMode.HTML
             )
         else:
-            posted = await message.copy(chat_id=int(channel_id), caption="")
-            await client.send_message(
+            posted = await poster.copy(chat_id=int(channel_id), caption="")
+            posted = await client.send_message(
                 int(channel_id), post_html, parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
     except Exception as exc:
         logger.exception("Could not publish the generated auto post")
+        session["step"] = "episode"
+        _persist_auto_post_sessions()
         return await message.reply_text(
             f"❌ Could not publish the post: `{exc}`\n"
-            "Your files and batch link are safe, and the poster step is still pending. "
-            "Fix the specific Telegram error shown above, then send the poster again."
+            "Your files, poster and batch link are safe. Send the episode count again to retry."
         )
 
     AUTO_POST_SESSIONS.pop(user_id, None)
@@ -396,6 +408,8 @@ async def _publish_auto_post(client: Client, message: Message, user_id: int):
     await message.reply_text(
         "✅ **AUTO POST PUBLISHED SUCCESSFULLY!**\n\n"
         f"Files: `{session.get('file_count', 0)}`\n"
+        f"Audio: `{metadata['audio']}`\n"
+        f"Episodes: `{metadata['episode']}`\n"
         f"Batch link: {session['batch_url']}" + posted_link
     )
 
@@ -1920,13 +1934,41 @@ async def incoming_private_messages(client: Client, message: Message):
 
     _restore_auto_post_session(user_id)
     if user_id in AUTO_POST_SESSIONS:
+        session = AUTO_POST_SESSIONS[user_id]
         if message.text and message.text.split(maxsplit=1)[0].split("@")[0] == "/cancel":
             AUTO_POST_SESSIONS.pop(user_id, None)
             _persist_auto_post_sessions()
-            return await message.reply_text("❌ Poster step cancelled. Your archived files and batch link remain saved.")
-        if getattr(message, "photo", None) or getattr(message, "document", None):
+            return await message.reply_text("❌ Auto-post cancelled. Your archived files and batch link remain saved.")
+
+        step = session.get("step", "poster")
+        if step == "poster":
+            document = getattr(message, "document", None)
+            is_image_document = bool(document and str(getattr(document, "mime_type", "")).startswith("image/"))
+            if not (getattr(message, "photo", None) or is_image_document):
+                return await message.reply_text("📸 Please send the anime poster as a photo or image document, or /cancel.")
+            session["poster_chat_id"] = int(getattr(getattr(message, "chat", None), "id", 0) or user_id)
+            session["poster_message_id"] = int(getattr(message, "id", 0) or 0)
+            session["step"] = "audio"
+            _persist_auto_post_sessions()
+            return await message.reply_text("🎧 **Send Audio Name**\n\nExample: `Tamil Esub`\n\nI will use your exact input in `{audio}`.")
+
+        if step == "audio":
+            if not message.text or not message.text.strip() or message.text.startswith("/"):
+                return await message.reply_text("🎧 Please type the audio name (for example `Tamil Esub`), or /cancel.")
+            session["audio"] = message.text.strip()
+            session["step"] = "episode"
+            _persist_auto_post_sessions()
+            return await message.reply_text("🔢 **Enter Episode Count**\n\nExample: `01 - 05`\n\nI will use your exact input everywhere `{episode}` appears.")
+
+        if step == "episode":
+            if not message.text or not message.text.strip() or message.text.startswith("/"):
+                return await message.reply_text("🔢 Please type the episode count/range (for example `01 - 05`), or /cancel.")
+            session["episode"] = message.text.strip()
+            session["step"] = "publishing"
+            _persist_auto_post_sessions()
             return await _publish_auto_post(client, message, user_id)
-        return await message.reply_text("📸 Please send the poster image now, or /cancel to stop posting. Your batch link is already saved.")
+
+        return await message.reply_text("⏳ Your post is being prepared. Please wait, or /cancel.")
 
     yato_pending = getattr(bot, "yato_pending_text", {})
     pending_key = yato_pending.get(user_id) if isinstance(yato_pending, dict) else None
@@ -1989,6 +2031,7 @@ async def incoming_private_messages(client: Client, message: Message):
 
         if action == "auto_post_post_template":
             template = telegram_entities_to_markdown(message).strip()
+            template = template.replace("{start_episode}", "{episode}").replace("{end_episode}", "{episode}")
             if not template or len(template) > 3500:
                 return await message.reply_text("Send a post template between 1 and 3500 characters, or /cancel.")
             if not any(token in template for token in ("{batch_link}", "[Batch Link]", "[Generated Batch Link]", "[Download Link]", "[Download]")):
@@ -2409,10 +2452,6 @@ async def incoming_private_messages(client: Client, message: Message):
         session = USER_UPLOAD_SESSIONS[user_id]
         if session.get("status") == "paused":
             return await message.reply_text("⏸ This upload session is paused. Tap RESUME or CANCEL before sending more files.")
-        if session.get("status") not in ("recording", "finalizing", "processing"):
-            return await message.reply_text(
-                "⚠️ This batch has already closed. Start a new /getlink session for this file; it was not added to the previous batch."
-            )
 
         source_message_id = int(getattr(message, "id", 0) or 0)
         if source_message_id <= 0:
@@ -2426,10 +2465,8 @@ async def incoming_private_messages(client: Client, message: Message):
         async with status_lock:
             if USER_UPLOAD_SESSIONS.get(user_id) is not session:
                 return
-            if session.get("status") not in ("recording", "finalizing", "processing"):
-                return await message.reply_text(
-                    "⚠️ This batch has already closed. Start a new /getlink session for this file; it was not added to the previous batch."
-                )
+            if session.get("status") not in ("recording", "finalizing"):
+                return
             source_messages = session.setdefault("source_messages", {})
             if source_message_id not in source_messages and len(source_messages) >= MAX_BATCH_MESSAGES:
                 return await message.reply_text(
@@ -2555,43 +2592,62 @@ async def callback_router(client: Client, query: CallbackQuery):
             if USER_UPLOAD_SESSIONS.get(user_id) is not session:
                 return await query.answer("This upload session has already finished.", show_alert=True)
 
+            # Telegram can deliver a forwarded multi-file burst as several
+            # updates. Keep accepting arrivals briefly after the admin taps
+            # GENERATE LINK, and only snapshot once the queue has been quiet.
             status_lock = session.setdefault("status_lock", asyncio.Lock())
             async with status_lock:
                 if session.get("status") not in ("recording", "finalizing"):
                     return await query.answer("This upload session is already being processed.", show_alert=True)
                 session["status"] = "finalizing"
 
+            quiet_seconds = 3.0
+            max_wait_seconds = 30.0
+            loop = asyncio.get_running_loop()
+            wait_started = loop.time()
+            while True:
+                async with status_lock:
+                    last_message_at = float(session.get("last_message_at", wait_started))
+                    quiet_for = loop.time() - last_message_at
+                    if quiet_for >= quiet_seconds or loop.time() - wait_started >= max_wait_seconds:
+                        session["status"] = "processing"
+                        source_messages = sort_upload_messages(session.get("source_messages", {}).values())
+                        break
+                    remaining = quiet_seconds - quiet_for
+                await asyncio.sleep(min(max(remaining, 0.1), 0.5))
+
             archived_by_source_id = session.setdefault("archived", {})
+            failed_ids = []
             progress_message = query.message
-            async def _archive_one_upload(source_message):
-                copied = await bot.file_storage.store_message(source_message)
-                if not copied:
-                    raise RuntimeError("Archive copy could not be verified")
-                total_queued = len(session.get("source_messages", {}))
-                total_verified = len(archived_by_source_id) + 1
-                if total_verified % 5 == 0 or total_verified == total_queued:
+
+            # Archive sequentially in the original private-chat message order.
+            position = 0
+            for source_message in source_messages:
+                position += 1
+                source_id = int(source_message.id)
+                if source_id in archived_by_source_id:
+                    continue
+                try:
+                    copied = await bot.file_storage.store_message(source_message)
+                    if not copied:
+                        raise RuntimeError("Archive copy could not be verified")
+                    archived_by_source_id[source_id] = int(copied.id)
+                except Exception:
+                    logger.exception("Could not archive /getlink source message %s", source_id)
+                    failed_ids.append(source_id)
+                if position % 10 == 0 or position == len(source_messages):
                     try:
                         await progress_message.edit_text(
-                            f"⏳ Saving upload: **{total_verified}/{total_queued}** messages verified.\n"
-                            "New files arriving during this step are still being added to the same batch."
+                            f"⏳ Saving upload: **{position}/{len(source_messages)}** messages processed.\n"
+                            f"Verified: **{len(archived_by_source_id)}** | Failed: **{len(failed_ids)}**"
                         )
                     except Exception as exc:
                         logger.debug("Could not update upload progress: %s", exc)
-                return int(copied.id)
-
-            # Drain the live queue rather than snapshotting it once. Telegram
-            # updates that arrive while the first files are being archived are
-            # appended and picked up in order before the batch is closed.
-            failed_ids = await drain_upload_session(
-                session, _archive_one_upload, quiet_seconds=5.0, poll_interval=0.25
-            )
-            source_messages = sort_upload_messages(session.get("source_messages", {}).values())
 
             if failed_ids:
-                async with status_lock:
-                    session["status"] = "recording"
+                session["status"] = "recording"
                 return await query.answer(
-                    f"{len(failed_ids)} message(s) could not be saved. Your successful files are safe; tap GENERATE LINK to retry the failed files.",
+                    f"{len(failed_ids)} message(s) could not be saved. Please tap GENERATE LINK to retry.",
                     show_alert=True,
                 )
 
@@ -2666,6 +2722,7 @@ async def callback_router(client: Client, query: CallbackQuery):
                     "batch_url": url,
                     "metadata": batch_metadata,
                     "file_count": len(mids),
+                    "step": "poster",
                     "created_at": time.time(),
                 }
                 _persist_auto_post_sessions()
@@ -2772,10 +2829,8 @@ async def callback_router(client: Client, query: CallbackQuery):
         await query.answer()
         await query.message.edit_text(
             "📝 **SET POST TEXT TEMPLATE**\n\n"
-            "Supported placeholders: `{title}`, `{year}`, `{quality}`, `{audio}`, `{start_episode}`, "
-            "`{end_episode}`, `{season_number}`, `{item_type}`, `{batch_link}`.\n"
-            "Also supports `[Title]`, `[Year]`, `[Quality]`, `[Audio]`, `[Start Episode]`, `[End Episode]`, "
-            "`[Season Number]`, `[Action Text]`, `[Item Type]`, `[Batch Link]`, and `[Generated Batch Link]`.\n\n"
+            "Supported placeholders: `{title}`, `{audio}`, `{episode}`, `{batch_link}`.\n"
+            "The bot asks for the poster, then Audio, then Episode Count. The exact Audio and Episode text you enter is used in the post.\n\n"
             "Unknown bracketed text (for example `[480p, 720p, 1080p]`) is kept unchanged. "
             "Telegram clickable links and common formatting are preserved. Send /cancel to abort."
         )
