@@ -43,6 +43,11 @@ from helper.url_shortener import (
     shorten_url,
     unwrap_shortener_start_param,
 )
+from helper.post_generator import (
+    DEFAULT_CAPTION_TEMPLATE, DEFAULT_POST_TEMPLATE,
+    detect_release_metadata, render_caption, render_post,
+    telegram_entities_to_markdown,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,6 +59,7 @@ logger = logging.getLogger("ANIFLIX-FILE-STORE-BOT")
 USER_UPLOAD_SESSIONS: Dict[int, Dict] = {}
 # In-memory tracking for /batch forwarding sessions
 USER_BATCH_SESSIONS: Dict[int, Dict] = {}
+AUTO_POST_SESSIONS: Dict[int, Dict] = {}
 # One-shot, channel-scoped /getlinkauto collection sessions.
 AUTO_CHANNEL_SESSIONS: Dict[int, Dict] = {}
 AUTO_COLLECTION_MIN = 1
@@ -268,6 +274,116 @@ async def _save_auto_collection_count(value: int) -> int:
     value = max(AUTO_COLLECTION_MIN, min(AUTO_COLLECTION_MAX, int(value)))
     await bot.state_store.set("auto_collect_count", value)
     return value
+
+
+def _auto_post_setting(key: str, default=None):
+    return bot.state_store.database.get_app_setting("auto_post", key, default)
+
+
+def _set_auto_post_setting(key: str, value):
+    bot.state_store.database.set_app_setting("auto_post", key, value)
+
+
+def _persist_auto_post_sessions():
+    bot.state_store.database.set_app_setting(
+        "auto_post", "pending_sessions",
+        {str(uid): data for uid, data in AUTO_POST_SESSIONS.items()},
+    )
+
+
+def _restore_auto_post_session(user_id: int):
+    if user_id in AUTO_POST_SESSIONS:
+        return AUTO_POST_SESSIONS[user_id]
+    saved = _auto_post_setting("pending_sessions", {})
+    if isinstance(saved, dict):
+        data = saved.get(str(user_id))
+        if isinstance(data, dict):
+            AUTO_POST_SESSIONS[user_id] = data
+    return AUTO_POST_SESSIONS.get(user_id)
+
+
+def _auto_post_enabled() -> bool:
+    return bool(_auto_post_setting("enabled", True))
+
+
+def _auto_caption_enabled() -> bool:
+    return bool(_auto_post_setting("caption_enabled", True))
+
+
+def _auto_post_panel_text() -> str:
+    channel_id = _auto_post_setting("channel_id", None)
+    return (
+        "🤖 **AUTO CAPTION & POST GENERATOR**\n\n"
+        f"• Auto posting: **{'ON' if _auto_post_enabled() else 'OFF'}**\n"
+        f"• Auto caption rename: **{'ON' if _auto_caption_enabled() else 'OFF'}**\n"
+        f"• Posting channel: `{channel_id or 'Not configured'}`\n\n"
+        "Workflow: Admin uploads files with `/getlink` → bot detects metadata, "
+        "renames only the Telegram captions, stores every file, creates ONE batch link, "
+        "asks for a poster, then publishes the poster with the generated post template.\n\n"
+        "The actual media filename and thumbnail are never changed."
+    )
+
+
+def _auto_post_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Toggle Auto Posting", callback_data="adm_autopost_toggle"),
+         InlineKeyboardButton("Toggle Caption Rename", callback_data="adm_autopost_caption_toggle")],
+        [InlineKeyboardButton("📢 Set Posting Channel", callback_data="adm_autopost_channel")],
+        [InlineKeyboardButton("✏️ Caption Template", callback_data="adm_autopost_caption_template")],
+        [InlineKeyboardButton("📝 Post Text Template", callback_data="adm_autopost_post_template")],
+        [InlineKeyboardButton("♻️ Reset Templates", callback_data="adm_autopost_reset")],
+        [InlineKeyboardButton("🔙 Admin Panel", callback_data="adm_back")],
+    ])
+
+
+async def _publish_auto_post(client: Client, message: Message, user_id: int):
+    session = AUTO_POST_SESSIONS.get(user_id)
+    if not session:
+        return
+    channel_id = _auto_post_setting("channel_id", None)
+    if not channel_id:
+        return await message.reply_text(
+            "⚠️ Posting channel is not configured. Open `/admin` → **Auto Caption & Post**, "
+            "set the posting channel, then send the poster image again. Your batch link is safe."
+        )
+    has_photo = bool(getattr(message, "photo", None))
+    document = getattr(message, "document", None)
+    is_image_document = bool(document and str(getattr(document, "mime_type", "")).startswith("image/"))
+    if not (has_photo or is_image_document):
+        return await message.reply_text("Please send the poster as a photo or image document, or /cancel.")
+
+    post_text = render_post(
+        _auto_post_setting("post_template", DEFAULT_POST_TEMPLATE),
+        session["metadata"], session["batch_url"],
+    )
+    try:
+        # Copying preserves the original poster image; it does not download/re-upload it.
+        if len(post_text) <= 1024:
+            posted = await message.copy(
+                chat_id=int(channel_id), caption=post_text, parse_mode="markdown"
+            )
+        else:
+            posted = await message.copy(chat_id=int(channel_id), caption="")
+            await client.send_message(int(channel_id), post_text, parse_mode="markdown", disable_web_page_preview=True)
+    except Exception as exc:
+        logger.exception("Could not publish the generated auto post")
+        return await message.reply_text(
+            f"❌ Could not publish the post: `{exc}`\nYour files and batch link are safe. "
+            "Check that the bot can post in the configured channel, then send the poster again."
+        )
+
+    AUTO_POST_SESSIONS.pop(user_id, None)
+    _persist_auto_post_sessions()
+    posted_link = ""
+    username = getattr(getattr(posted, "chat", None), "username", None)
+    posted_id = getattr(posted, "id", None)
+    if username and posted_id:
+        posted_link = f"\nPost: https://t.me/{username}/{posted_id}"
+    await message.reply_text(
+        "✅ **AUTO POST PUBLISHED SUCCESSFULLY!**\n\n"
+        f"Files: `{session.get('file_count', 0)}`\n"
+        f"Batch link: {session['batch_url']}" + posted_link
+    )
 
 
 # Filename metadata detection used by /getlinkauto. This is independent from
@@ -1611,6 +1727,7 @@ async def admin_panel(client: Client, message: Message):
         [InlineKeyboardButton("📝 Edit Welcome", callback_data="adm_edit_welcome"),
          InlineKeyboardButton("📬 Broadcast", callback_data="adm_broadcast")],
         [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
+        [InlineKeyboardButton("🤖 Auto Caption & Post", callback_data="adm_autopost")],
         [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
         [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
@@ -1786,6 +1903,16 @@ async def incoming_private_messages(client: Client, message: Message):
     if bot.state_store.database.is_user_banned(user_id):
         return await message.reply_text("⛔ You are blocked from using this bot.")
 
+    _restore_auto_post_session(user_id)
+    if user_id in AUTO_POST_SESSIONS:
+        if message.text and message.text.split(maxsplit=1)[0].split("@")[0] == "/cancel":
+            AUTO_POST_SESSIONS.pop(user_id, None)
+            _persist_auto_post_sessions()
+            return await message.reply_text("❌ Poster step cancelled. Your archived files and batch link remain saved.")
+        if getattr(message, "photo", None) or getattr(message, "document", None):
+            return await _publish_auto_post(client, message, user_id)
+        return await message.reply_text("📸 Please send the poster image now, or /cancel to stop posting. Your batch link is already saved.")
+
     yato_pending = getattr(bot, "yato_pending_text", {})
     pending_key = yato_pending.get(user_id) if isinstance(yato_pending, dict) else None
     if pending_key:
@@ -1812,6 +1939,53 @@ async def incoming_private_messages(client: Client, message: Message):
             ADMIN_PENDING_ACTIONS.pop(user_id, None)
             ADMIN_PENDING_DATA.pop(user_id, None)
             return await message.reply_text("⛔ Unauthorized.")
+        if action == "auto_post_channel":
+            forwarded = _forwarded_channel(message)
+            raw = (message.text or "").strip()
+            channel_id = int(forwarded.id) if forwarded else (int(raw) if re.fullmatch(r"-100\d+", raw) else 0)
+            if not channel_id:
+                return await message.reply_text("Forward a channel post or send a valid numeric channel ID beginning with -100, or /cancel.")
+            try:
+                chat = await client.get_chat(channel_id)
+                me = await client.get_me()
+                member = await client.get_chat_member(channel_id, me.id)
+                status = _member_status_name(member)
+                privileges = getattr(member, "privileges", None)
+                if status not in {"ADMINISTRATOR", "OWNER", "CREATOR"}:
+                    raise PermissionError("The bot must be an administrator in the posting channel.")
+                if status == "ADMINISTRATOR" and not getattr(privileges, "can_post_messages", False):
+                    raise PermissionError("The bot needs Post Messages permission in that channel.")
+            except Exception as exc:
+                return await message.reply_text(f"❌ Cannot use that posting channel: `{exc}`. Try again or /cancel.")
+            _set_auto_post_setting("channel_id", int(chat.id))
+            ADMIN_PENDING_ACTIONS.pop(user_id, None)
+            ADMIN_PENDING_DATA.pop(user_id, None)
+            return await message.reply_text(
+                f"✅ Auto-post channel saved: **{chat.title or 'Channel'}** (`{chat.id}`).",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🤖 Auto Caption & Post", callback_data="adm_autopost")]])
+            )
+
+        if action == "auto_post_caption_template":
+            template = telegram_entities_to_markdown(message).strip()
+            if not template or len(template) > 900:
+                return await message.reply_text("Send a caption template between 1 and 900 characters, or /cancel.")
+            required = ("{title}",)
+            if not any(token in template for token in required):
+                return await message.reply_text("Your caption template must include `{title}`. Please try again or /cancel.")
+            _set_auto_post_setting("caption_template", template)
+            ADMIN_PENDING_ACTIONS.pop(user_id, None)
+            return await message.reply_text("✅ Auto caption template saved.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🤖 Auto Caption & Post", callback_data="adm_autopost")]]))
+
+        if action == "auto_post_post_template":
+            template = telegram_entities_to_markdown(message).strip()
+            if not template or len(template) > 3500:
+                return await message.reply_text("Send a post template between 1 and 3500 characters, or /cancel.")
+            if not any(token in template for token in ("{batch_link}", "[Batch Link]", "[Download]")):
+                return await message.reply_text("Include `{batch_link}`, `[Batch Link]`, or `[Download]` so the post contains its generated file link.")
+            _set_auto_post_setting("post_template", template)
+            ADMIN_PENDING_ACTIONS.pop(user_id, None)
+            return await message.reply_text("✅ Auto post text template saved.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🤖 Auto Caption & Post", callback_data="adm_autopost")]]))
+
         if action == "fsub_add_forward":
             channel = _forwarded_channel(message)
             if channel is None:
@@ -2391,6 +2565,34 @@ async def callback_router(client: Client, query: CallbackQuery):
                     show_alert=True,
                 )
 
+            auto_settings = bot.state_store.get("auto_detect_settings", {})
+            batch_metadata = detect_release_metadata(source_messages, auto_settings)
+            caption_renamed = 0
+            if _auto_caption_enabled():
+                caption_template = _auto_post_setting("caption_template", DEFAULT_CAPTION_TEMPLATE)
+                for source_message in source_messages:
+                    source_id = int(source_message.id)
+                    archived_id = archived_by_source_id.get(source_id)
+                    if not archived_id:
+                        continue
+                    has_media = any(getattr(source_message, field, None) for field in ("document", "video", "audio", "animation", "photo"))
+                    if not has_media:
+                        continue
+                    per_file_metadata = detect_release_metadata([source_message], auto_settings)
+                    new_caption = render_caption(caption_template, per_file_metadata)
+                    try:
+                        await client.edit_message_caption(
+                            chat_id=bot.archive_channel_id,
+                            message_id=int(archived_id),
+                            caption=new_caption,
+                            parse_mode=None,
+                        )
+                        caption_renamed += 1
+                    except Exception as exc:
+                        # Keep the archived media and continue link generation if a
+                        # particular Telegram media type does not allow caption edits.
+                        logger.warning("Could not auto-rename caption for archive message %s: %s", archived_id, exc)
+
             mids = ordered_archive_message_ids(archived_by_source_id)
             if not mids:
                 session["status"] = "recording"
@@ -2429,12 +2631,33 @@ async def callback_router(client: Client, query: CallbackQuery):
                 "getlink upload",
             )
             await query.answer("Ordered batch link generated successfully!")
-            await query.message.edit_text(
-                f"🎉 **Batch Generated Successfully!**\n\n"
-                f"• Count: `{len(mids)}` messages\n"
-                f"• Order: **Preserved**\n"
-                f"• Shareable Link: {url}"
-            )
+            if _auto_post_enabled():
+                AUTO_POST_SESSIONS[user_id] = {
+                    "batch_url": url,
+                    "metadata": batch_metadata,
+                    "file_count": len(mids),
+                    "created_at": time.time(),
+                }
+                _persist_auto_post_sessions()
+                channel_id = _auto_post_setting("channel_id", None)
+                await query.message.edit_text(
+                    "✅ **FILES SAVED & ONE BATCH LINK GENERATED**\n\n"
+                    f"• Files: `{len(mids)}`\n"
+                    f"• Captions renamed: `{caption_renamed}`\n"
+                    f"• Batch link: {url}\n\n"
+                    + (f"• Posting channel: `{channel_id}`\n\n" if channel_id else "⚠️ Posting channel is not configured yet. Set it in `/admin` → Auto Caption & Post.\n\n")
+                    + "📸 **Now send me the poster image.**\n"
+                    "I will publish the poster with the generated post template and embedded batch link. "
+                    "Send /cancel to cancel only the posting step; saved files and link will remain safe."
+                )
+            else:
+                await query.message.edit_text(
+                    f"🎉 **Batch Generated Successfully!**\n\n"
+                    f"• Count: `{len(mids)}` messages\n"
+                    f"• Order: **Preserved**\n"
+                    f"• Captions renamed: `{caption_renamed}`\n"
+                    f"• Shareable Link: {url}"
+                )
 
     elif data == "gen_link_pause":
         session = USER_UPLOAD_SESSIONS.get(user_id)
@@ -2472,6 +2695,66 @@ async def callback_router(client: Client, query: CallbackQuery):
             del USER_UPLOAD_SESSIONS[user_id]
         await query.answer("Upload session cancelled.")
         await query.message.edit_text("❌ Upload session cancelled.")
+
+    elif data == "adm_autopost":
+        ADMIN_PENDING_ACTIONS.pop(user_id, None)
+        ADMIN_PENDING_DATA.pop(user_id, None)
+        await query.answer()
+        await query.message.edit_text(_auto_post_panel_text(), reply_markup=_auto_post_panel_keyboard())
+
+    elif data == "adm_autopost_toggle":
+        enabled = not _auto_post_enabled()
+        _set_auto_post_setting("enabled", enabled)
+        await query.answer("Auto posting enabled." if enabled else "Auto posting disabled.")
+        await query.message.edit_text(_auto_post_panel_text(), reply_markup=_auto_post_panel_keyboard())
+
+    elif data == "adm_autopost_caption_toggle":
+        enabled = not _auto_caption_enabled()
+        _set_auto_post_setting("caption_enabled", enabled)
+        await query.answer("Auto caption rename enabled." if enabled else "Auto caption rename disabled.")
+        await query.message.edit_text(_auto_post_panel_text(), reply_markup=_auto_post_panel_keyboard())
+
+    elif data == "adm_autopost_channel":
+        ADMIN_PENDING_ACTIONS[user_id] = "auto_post_channel"
+        ADMIN_PENDING_DATA.pop(user_id, None)
+        await query.answer()
+        await query.message.edit_text(
+            "📢 **SET AUTO-POST CHANNEL**\n\n"
+            "Forward any post from the destination channel, or send its numeric channel ID (usually starts with `-100`).\n"
+            "The bot must be an administrator there with permission to post messages. Send /cancel to abort."
+        )
+
+    elif data == "adm_autopost_caption_template":
+        ADMIN_PENDING_ACTIONS[user_id] = "auto_post_caption_template"
+        ADMIN_PENDING_DATA.pop(user_id, None)
+        await query.answer()
+        await query.message.edit_text(
+            "✏️ **SET AUTO CAPTION TEMPLATE**\n\n"
+            "Send one template. Supported placeholders: `{title}`, `{year}`, `{type}`, `{season_episode}`, "
+            "`{season_number}`, `{episode}`, `{language}`, `{subtitle}`, `{quality}`.\n\n"
+            "Example:\n`@ANIFLIXANIMETAMIL - {title} {season_episode} [{language}] {subtitle} [{quality}]`\n"
+            "Only the Telegram caption changes. Actual filenames and thumbnails stay unchanged. Send /cancel to abort."
+        )
+
+    elif data == "adm_autopost_post_template":
+        ADMIN_PENDING_ACTIONS[user_id] = "auto_post_post_template"
+        ADMIN_PENDING_DATA.pop(user_id, None)
+        await query.answer()
+        await query.message.edit_text(
+            "📝 **SET POST TEXT TEMPLATE**\n\n"
+            "Supported placeholders: `{title}`, `{year}`, `{quality}`, `{audio}`, `{start_episode}`, "
+            "`{end_episode}`, `{season_number}`, `{item_type}`, `{batch_link}`.\n"
+            "Also supports `[Title]`, `[Year]`, `[Quality]`, `[Audio]`, `[Start Episode]`, `[End Episode]`, "
+            "`[Season Number]`, `[Action Text]`, `[Item Type]`, and `[Batch Link]`.\n\n"
+            "Unknown bracketed text (for example `[480p, 720p, 1080p]`) is kept unchanged. "
+            "Telegram clickable links and common formatting are preserved. Send /cancel to abort."
+        )
+
+    elif data == "adm_autopost_reset":
+        _set_auto_post_setting("caption_template", DEFAULT_CAPTION_TEMPLATE)
+        _set_auto_post_setting("post_template", DEFAULT_POST_TEMPLATE)
+        await query.answer("Default caption and post templates restored.")
+        await query.message.edit_text(_auto_post_panel_text(), reply_markup=_auto_post_panel_keyboard())
 
     elif data == "adm_epicollect":
         ADMIN_PENDING_ACTIONS.pop(user_id, None)
@@ -2767,6 +3050,7 @@ async def callback_router(client: Client, query: CallbackQuery):
             [InlineKeyboardButton("📝 Edit Welcome", callback_data="adm_edit_welcome"),
              InlineKeyboardButton("📬 Broadcast", callback_data="adm_broadcast")],
             [InlineKeyboardButton("📥 Epi Collecting", callback_data="adm_epicollect")],
+            [InlineKeyboardButton("🤖 Auto Caption & Post", callback_data="adm_autopost")],
             [InlineKeyboardButton("🔗 URL Shortener", callback_data="adm_shortener")],
         [InlineKeyboardButton("🗑️ Auto Delete", callback_data="adm_autodel")],
         [InlineKeyboardButton("📈 Link Click Statistics", callback_data="adm_link_clicks")],
