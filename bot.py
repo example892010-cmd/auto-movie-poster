@@ -36,7 +36,9 @@ from helper.storage import (
     deliver_archived_messages,
     save_batch_manifest,
 )
-from helper.upload_order import ordered_archive_message_ids, sort_upload_messages
+from helper.upload_order import (
+    drain_upload_session, ordered_archive_message_ids, sort_upload_messages,
+)
 from helper.url_shortener import (
     is_http_url,
     make_shortener_start_param,
@@ -2407,6 +2409,10 @@ async def incoming_private_messages(client: Client, message: Message):
         session = USER_UPLOAD_SESSIONS[user_id]
         if session.get("status") == "paused":
             return await message.reply_text("⏸ This upload session is paused. Tap RESUME or CANCEL before sending more files.")
+        if session.get("status") not in ("recording", "finalizing", "processing"):
+            return await message.reply_text(
+                "⚠️ This batch has already closed. Start a new /getlink session for this file; it was not added to the previous batch."
+            )
 
         source_message_id = int(getattr(message, "id", 0) or 0)
         if source_message_id <= 0:
@@ -2420,8 +2426,10 @@ async def incoming_private_messages(client: Client, message: Message):
         async with status_lock:
             if USER_UPLOAD_SESSIONS.get(user_id) is not session:
                 return
-            if session.get("status") not in ("recording", "finalizing"):
-                return
+            if session.get("status") not in ("recording", "finalizing", "processing"):
+                return await message.reply_text(
+                    "⚠️ This batch has already closed. Start a new /getlink session for this file; it was not added to the previous batch."
+                )
             source_messages = session.setdefault("source_messages", {})
             if source_message_id not in source_messages and len(source_messages) >= MAX_BATCH_MESSAGES:
                 return await message.reply_text(
@@ -2547,62 +2555,43 @@ async def callback_router(client: Client, query: CallbackQuery):
             if USER_UPLOAD_SESSIONS.get(user_id) is not session:
                 return await query.answer("This upload session has already finished.", show_alert=True)
 
-            # Telegram can deliver a forwarded multi-file burst as several
-            # updates. Keep accepting arrivals briefly after the admin taps
-            # GENERATE LINK, and only snapshot once the queue has been quiet.
             status_lock = session.setdefault("status_lock", asyncio.Lock())
             async with status_lock:
                 if session.get("status") not in ("recording", "finalizing"):
                     return await query.answer("This upload session is already being processed.", show_alert=True)
                 session["status"] = "finalizing"
 
-            quiet_seconds = 3.0
-            max_wait_seconds = 30.0
-            loop = asyncio.get_running_loop()
-            wait_started = loop.time()
-            while True:
-                async with status_lock:
-                    last_message_at = float(session.get("last_message_at", wait_started))
-                    quiet_for = loop.time() - last_message_at
-                    if quiet_for >= quiet_seconds or loop.time() - wait_started >= max_wait_seconds:
-                        session["status"] = "processing"
-                        source_messages = sort_upload_messages(session.get("source_messages", {}).values())
-                        break
-                    remaining = quiet_seconds - quiet_for
-                await asyncio.sleep(min(max(remaining, 0.1), 0.5))
-
             archived_by_source_id = session.setdefault("archived", {})
-            failed_ids = []
             progress_message = query.message
-
-            # Archive sequentially in the original private-chat message order.
-            position = 0
-            for source_message in source_messages:
-                position += 1
-                source_id = int(source_message.id)
-                if source_id in archived_by_source_id:
-                    continue
-                try:
-                    copied = await bot.file_storage.store_message(source_message)
-                    if not copied:
-                        raise RuntimeError("Archive copy could not be verified")
-                    archived_by_source_id[source_id] = int(copied.id)
-                except Exception:
-                    logger.exception("Could not archive /getlink source message %s", source_id)
-                    failed_ids.append(source_id)
-                if position % 10 == 0 or position == len(source_messages):
+            async def _archive_one_upload(source_message):
+                copied = await bot.file_storage.store_message(source_message)
+                if not copied:
+                    raise RuntimeError("Archive copy could not be verified")
+                total_queued = len(session.get("source_messages", {}))
+                total_verified = len(archived_by_source_id) + 1
+                if total_verified % 5 == 0 or total_verified == total_queued:
                     try:
                         await progress_message.edit_text(
-                            f"⏳ Saving upload: **{position}/{len(source_messages)}** messages processed.\n"
-                            f"Verified: **{len(archived_by_source_id)}** | Failed: **{len(failed_ids)}**"
+                            f"⏳ Saving upload: **{total_verified}/{total_queued}** messages verified.\n"
+                            "New files arriving during this step are still being added to the same batch."
                         )
                     except Exception as exc:
                         logger.debug("Could not update upload progress: %s", exc)
+                return int(copied.id)
+
+            # Drain the live queue rather than snapshotting it once. Telegram
+            # updates that arrive while the first files are being archived are
+            # appended and picked up in order before the batch is closed.
+            failed_ids = await drain_upload_session(
+                session, _archive_one_upload, quiet_seconds=5.0, poll_interval=0.25
+            )
+            source_messages = sort_upload_messages(session.get("source_messages", {}).values())
 
             if failed_ids:
-                session["status"] = "recording"
+                async with status_lock:
+                    session["status"] = "recording"
                 return await query.answer(
-                    f"{len(failed_ids)} message(s) could not be saved. Please tap GENERATE LINK to retry.",
+                    f"{len(failed_ids)} message(s) could not be saved. Your successful files are safe; tap GENERATE LINK to retry the failed files.",
                     show_alert=True,
                 )
 
