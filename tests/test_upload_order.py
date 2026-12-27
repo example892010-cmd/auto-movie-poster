@@ -53,5 +53,89 @@ class UploadOrderTests(unittest.TestCase):
         self.assertIn('ordered_archive_message_ids(archived_by_source_id)', source)
 
 
+class LiveUploadQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_thirteen_files_and_late_arrival_are_all_archived_in_order(self):
+        import asyncio
+        from helper.upload_order import drain_upload_session
+
+        loop = asyncio.get_running_loop()
+        session = {
+            "status": "finalizing",
+            "source_messages": {i: SimpleNamespace(id=i) for i in range(1, 14)},
+            "archived": {},
+            "status_lock": asyncio.Lock(),
+            "last_message_at": loop.time(),
+        }
+        archived_order = []
+
+        async def archive_one(message):
+            archived_order.append(message.id)
+            if message.id == 3:
+                # Simulate Telegram delivering another update after archiving
+                # has already started; it must join this same batch.
+                async with session["status_lock"]:
+                    session["source_messages"][14] = SimpleNamespace(id=14)
+                    session["last_message_at"] = loop.time()
+            await asyncio.sleep(0.001)
+            return 1000 + message.id
+
+        failed = await drain_upload_session(
+            session, archive_one, quiet_seconds=0.02, poll_interval=0.002
+        )
+        self.assertEqual(failed, [])
+        self.assertEqual(archived_order, list(range(1, 15)))
+        self.assertEqual(len(session["archived"]), 14)
+        self.assertEqual(session["status"], "closing")
+
+    async def test_failed_items_remain_retryable_without_recopied_successes(self):
+        import asyncio
+        from helper.upload_order import drain_upload_session
+
+        loop = asyncio.get_running_loop()
+        session = {
+            "status": "finalizing",
+            "source_messages": {i: SimpleNamespace(id=i) for i in range(1, 14)},
+            "archived": {},
+            "status_lock": asyncio.Lock(),
+            "last_message_at": loop.time(),
+        }
+        attempts = {3: 0}
+
+        async def first_pass(message):
+            if message.id == 3:
+                attempts[3] += 1
+                raise RuntimeError("temporary archive failure")
+            return 2000 + message.id
+
+        failed = await drain_upload_session(
+            session, first_pass, quiet_seconds=0.01, poll_interval=0.002
+        )
+        self.assertEqual(failed, [3])
+        self.assertEqual(len(session["archived"]), 12)
+
+        session["status"] = "recording"
+        session["last_message_at"] = loop.time()
+        retry_order = []
+
+        async def retry(message):
+            retry_order.append(message.id)
+            return 2000 + message.id
+
+        failed_again = await drain_upload_session(
+            session, retry, quiet_seconds=0.01, poll_interval=0.002
+        )
+        self.assertEqual(failed_again, [])
+        self.assertEqual(retry_order, [3])
+        self.assertEqual(len(session["archived"]), 13)
+
+
+    def test_getlink_accepts_updates_while_archive_is_processing(self):
+        source = (ROOT / "bot.py").read_text(encoding="utf-8")
+        self.assertIn('("recording", "finalizing", "processing")', source)
+        self.assertIn('drain_upload_session(', source)
+        self.assertIn('quiet_seconds=5.0', source)
+        self.assertIn('"closing"', (ROOT / "helper/upload_order.py").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

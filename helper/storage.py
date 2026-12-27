@@ -56,10 +56,35 @@ async def archive_and_verify(
             delay = max(1, int(getattr(wait, "value", 1) or 1))
             logger.warning("Telegram FloodWait while archiving; sleeping %s seconds.", delay)
             await asyncio.sleep(delay)
-        except (TimeoutError, ConnectionError, OSError):
+        except (TimeoutError, ConnectionError, OSError, asyncio.TimeoutError):
             if attempt + 1 >= MAX_TELEGRAM_RETRIES:
                 raise
-            await asyncio.sleep(min(2 ** attempt, 8))
+            delay = min(2 ** attempt, 8)
+            logger.warning(
+                "Temporary network failure while archiving source message %s; retry %s/%s in %ss.",
+                getattr(source_message, "id", "?"), attempt + 1, MAX_TELEGRAM_RETRIES - 1, delay,
+            )
+            await asyncio.sleep(delay)
+        except RPCError as exc:
+            # Telegram 5xx/server-side RPC failures are transient. Do not retry
+            # permanent BadRequest/Forbidden errors, which need user action.
+            code = getattr(exc, "CODE", None)
+            if code is None:
+                code = getattr(exc, "code", None)
+            error_name = type(exc).__name__.upper()
+            retryable = (isinstance(code, int) and code >= 500) or any(
+                marker in error_name
+                for marker in ("INTERNALSERVER", "SERVICEUNAVAILABLE", "TIMEOUT", "INTERDC")
+            )
+            if not retryable or attempt + 1 >= MAX_TELEGRAM_RETRIES:
+                raise
+            delay = min(2 ** attempt, 8)
+            logger.warning(
+                "Temporary Telegram RPC failure (%s) while archiving source message %s; retry %s/%s in %ss.",
+                type(exc).__name__, getattr(source_message, "id", "?"),
+                attempt + 1, MAX_TELEGRAM_RETRIES - 1, delay,
+            )
+            await asyncio.sleep(delay)
     if copied is None:
         raise RuntimeError("Archive copy did not return a message after retries")
     if not copied or not getattr(copied, "id", None):
@@ -106,10 +131,35 @@ async def deliver_archived_message(
             logger.warning("Telegram FloodWait while delivering archive message %s; sleeping %s seconds.",
                            message_id, delay)
             await asyncio.sleep(delay)
-        except (TimeoutError, ConnectionError, OSError):
+        except (TimeoutError, ConnectionError, OSError, asyncio.TimeoutError):
             if attempt + 1 >= MAX_TELEGRAM_RETRIES:
                 raise
-            await asyncio.sleep(min(2 ** attempt, 8))
+            delay = min(2 ** attempt, 8)
+            logger.warning(
+                "Temporary network failure while archiving source message %s; retry %s/%s in %ss.",
+                getattr(source_message, "id", "?"), attempt + 1, MAX_TELEGRAM_RETRIES - 1, delay,
+            )
+            await asyncio.sleep(delay)
+        except RPCError as exc:
+            # Telegram 5xx/server-side RPC failures are transient. Do not retry
+            # permanent BadRequest/Forbidden errors, which need user action.
+            code = getattr(exc, "CODE", None)
+            if code is None:
+                code = getattr(exc, "code", None)
+            error_name = type(exc).__name__.upper()
+            retryable = (isinstance(code, int) and code >= 500) or any(
+                marker in error_name
+                for marker in ("INTERNALSERVER", "SERVICEUNAVAILABLE", "TIMEOUT", "INTERDC")
+            )
+            if not retryable or attempt + 1 >= MAX_TELEGRAM_RETRIES:
+                raise
+            delay = min(2 ** attempt, 8)
+            logger.warning(
+                "Temporary Telegram RPC failure (%s) while archiving source message %s; retry %s/%s in %ss.",
+                type(exc).__name__, getattr(source_message, "id", "?"),
+                attempt + 1, MAX_TELEGRAM_RETRIES - 1, delay,
+            )
+            await asyncio.sleep(delay)
     raise RuntimeError(f"Could not deliver archive message {message_id} after retries")
 
 
